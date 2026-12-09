@@ -43,6 +43,13 @@ pub fn get_form_action(html: &str, marker: &str) -> Option<String> {
     None
 }
 
+pub fn get_kc_context_string(html: &str, key: &str) -> Option<String> {
+    let pattern = format!(r#""{}"\s*:\s*("(?:[^"\\]|\\.)*")"#, regex::escape(key));
+    let re = Regex::new(&pattern).ok()?;
+    let literal = re.captures(html)?.get(1)?.as_str();
+    serde_json::from_str(literal).ok()
+}
+
 pub fn get_hidden_inputs(html: &str) -> Vec<(String, String)> {
     let (Ok(input_re), Ok(attr_re)) = (
         Regex::new(r#"(?is)<input\b[^>]*type="hidden"[^>]*>"#),
@@ -67,7 +74,9 @@ pub fn get_hidden_inputs(html: &str) -> Vec<(String, String)> {
 }
 
 pub fn is_otp_page(html: &str) -> bool {
-    html.contains("kc-form-otp") || html.contains(r#"name="totp""#)
+    html.contains("kc-form-otp")
+        || html.contains(r#"name="totp""#)
+        || html.contains(r#""templateName": "login-otp.ftl""#)
 }
 
 pub fn get_keycloak_feedback(html: &str) -> Option<String> {
@@ -75,6 +84,7 @@ pub fn get_keycloak_feedback(html: &str) -> Option<String> {
         r#"(?is)id="input-error[^"]*"[^>]*>\s*([^<]{1,300})"#,
         r#"(?is)class="[^"]*alert-error[^"]*"[^>]*>.*?<span[^>]*>([^<]{1,300})"#,
         r#"(?is)class="[^"]*alert-error[^"]*"[^>]*>\s*([^<]{1,300})"#,
+        r#"(?is)"message"\s*:\s*\{[^}]*"summary"\s*:\s*"([^"]{1,300})""#,
         r#"Invalid username or password."#,
     ];
     for pattern in patterns {
@@ -168,7 +178,9 @@ mod tests {
         assert!(has_local_login_form(
             r#"<input id="user_name" name="user_name" type="text">"#
         ));
-        assert!(!has_local_login_form(r#"<a href="/user/oauth2/Keycloak">Sign in</a>"#));
+        assert!(!has_local_login_form(
+            r#"<a href="/user/oauth2/Keycloak">Sign in</a>"#
+        ));
     }
 
     #[test]
@@ -198,6 +210,21 @@ mod tests {
     }
 
     #[test]
+    fn kc_context_login_action_is_extracted_and_unescaped() {
+        let html = r#"<script>const kcContext = {
+    "url": {
+        "oauthAction": "\/realms/cozy/login-actions/authenticate",
+        "loginAction": "https://kc.example.com\/realms/cozy/login-actions/authenticate?session_code=abc&execution=e1&client_id=forgejo&tab_id=t1",
+    },
+};</script>"#;
+        assert_eq!(
+            get_kc_context_string(html, "loginAction").as_deref(),
+            Some("https://kc.example.com/realms/cozy/login-actions/authenticate?session_code=abc&execution=e1&client_id=forgejo&tab_id=t1")
+        );
+        assert!(get_kc_context_string(html, "registrationAction").is_none());
+    }
+
+    #[test]
     fn hidden_inputs_handle_missing_value_and_attribute_order() {
         let html = r#"<input type="hidden" id="id-hidden-input" name="credentialId" />
             <input type="hidden" name="execution" value="e&amp;1">"#;
@@ -211,7 +238,9 @@ mod tests {
     fn otp_page_is_detected() {
         assert!(is_otp_page(r#"<form id="kc-form-otp" action="x">"#));
         assert!(is_otp_page(r#"<input name="totp" type="text">"#));
+        assert!(is_otp_page(r#""templateName": "login-otp.ftl","#));
         assert!(!is_otp_page(r#"<form id="kc-form-login">"#));
+        assert!(!is_otp_page(r#""templateName": "login.ftl","#));
     }
 
     #[test]
@@ -227,6 +256,13 @@ mod tests {
             )
             .as_deref(),
             Some("Account is disabled")
+        );
+        assert_eq!(
+            get_keycloak_feedback(
+                r#""message": { "type": "error", "summary": "Invalid username or password." },"#
+            )
+            .as_deref(),
+            Some("Invalid username or password.")
         );
         assert!(get_keycloak_feedback("<div>no feedback</div>").is_none());
     }

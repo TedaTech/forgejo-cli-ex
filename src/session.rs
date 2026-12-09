@@ -257,13 +257,12 @@ impl UiSession {
         username: &str,
         password: &str,
     ) -> eyre::Result<()> {
-        let provider_url = if provider_href.starts_with("http://")
-            || provider_href.starts_with("https://")
-        {
-            provider_href.to_string()
-        } else {
-            format!("{}{}", self.request_base_url(), provider_href)
-        };
+        let provider_url =
+            if provider_href.starts_with("http://") || provider_href.starts_with("https://") {
+                provider_href.to_string()
+            } else {
+                format!("{}{}", self.request_base_url(), provider_href)
+            };
 
         let provider_page = self
             .client
@@ -283,8 +282,9 @@ impl UiSession {
             ));
         }
 
-        let action = html::get_form_action(&sso_html, "login-actions/authenticate").ok_or_else(
-            || {
+        let action = html::get_form_action(&sso_html, "login-actions/authenticate")
+            .or_else(|| html::get_kc_context_string(&sso_html, "loginAction"))
+            .ok_or_else(|| {
                 if is_logged_out_url(&provider_final_url) {
                     eyre!(
                         "SSO provider link redirected back to the Forgejo login page instead of an SSO login form."
@@ -292,8 +292,7 @@ impl UiSession {
                 } else {
                     eyre!("Could not find the SSO login form on '{}'.", provider_final_url)
                 }
-            },
-        )?;
+            })?;
 
         let mut form: Vec<(String, String)> = html::get_hidden_inputs(&sso_html);
         form.push(("username".to_string(), username.to_string()));
