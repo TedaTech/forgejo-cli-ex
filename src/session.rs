@@ -200,7 +200,28 @@ impl UiSession {
             .text()
             .await
             .wrap_err("failed to read login html")?;
-        let csrf = html::get_csrf_from_login_html(&login_html);
+
+        if html::has_local_login_form(&login_html) {
+            self.finish_local_login(&login_html, &login_url, username, password)
+                .await
+        } else if let Some(href) = html::get_oauth_provider_href(&login_html) {
+            self.login_with_sso(&href, username, password).await
+        } else {
+            Err(eyre!(
+                "Login page at '{}' has neither a local login form nor an SSO provider link; cannot log in.",
+                login_url
+            ))
+        }
+    }
+
+    async fn finish_local_login(
+        &self,
+        login_html: &str,
+        login_url: &str,
+        username: &str,
+        password: &str,
+    ) -> eyre::Result<()> {
+        let csrf = html::get_csrf_from_login_html(login_html);
 
         let mut form = vec![
             ("user_name", username.to_string()),
@@ -212,7 +233,7 @@ impl UiSession {
         }
 
         self.client
-            .post(&login_url)
+            .post(login_url)
             .form(&form)
             .send()
             .await
@@ -224,6 +245,88 @@ impl UiSession {
                 "Login failed for '{}' on '{}' (landed on /user/login while validating).",
                 username,
                 self.base_url
+            ));
+        }
+
+        Ok(())
+    }
+
+    async fn login_with_sso(
+        &self,
+        provider_href: &str,
+        username: &str,
+        password: &str,
+    ) -> eyre::Result<()> {
+        let provider_url =
+            if provider_href.starts_with("http://") || provider_href.starts_with("https://") {
+                provider_href.to_string()
+            } else {
+                format!("{}{}", self.request_base_url(), provider_href)
+            };
+
+        let provider_page = self
+            .client
+            .get(&provider_url)
+            .send()
+            .await
+            .wrap_err("failed to follow SSO provider link")?;
+        let provider_final_url = provider_page.url().clone();
+        let sso_html = provider_page
+            .text()
+            .await
+            .wrap_err("failed to read SSO login page")?;
+
+        if html::is_otp_page(&sso_html) {
+            return Err(eyre!(
+                "SSO login requires a second factor (OTP), which is not supported."
+            ));
+        }
+
+        let action = html::get_form_action(&sso_html, "login-actions/authenticate")
+            .or_else(|| html::get_kc_context_string(&sso_html, "loginAction"))
+            .ok_or_else(|| {
+                if is_logged_out_url(&provider_final_url) {
+                    eyre!(
+                        "SSO provider link redirected back to the Forgejo login page instead of an SSO login form."
+                    )
+                } else {
+                    eyre!("Could not find the SSO login form on '{}'.", provider_final_url)
+                }
+            })?;
+
+        let mut form: Vec<(String, String)> = html::get_hidden_inputs(&sso_html);
+        form.push(("username".to_string(), username.to_string()));
+        form.push(("password".to_string(), password.to_string()));
+
+        let post_resp = self
+            .client
+            .post(&action)
+            .form(&form)
+            .send()
+            .await
+            .wrap_err("failed to post SSO login form")?;
+        let post_final_url = post_resp.url().clone();
+        let post_html = post_resp.text().await.unwrap_or_default();
+
+        let ok = self.test_session().await?;
+        if !ok {
+            if html::is_otp_page(&post_html) {
+                return Err(eyre!(
+                    "SSO login requires a second factor (OTP), which is not supported."
+                ));
+            }
+            let feedback = html::get_keycloak_feedback(&post_html)
+                .map(|f| {
+                    let f = f.strip_suffix('.').unwrap_or(&f);
+                    format!(": {f}")
+                })
+                .unwrap_or_default();
+            return Err(eyre!(
+                "SSO login failed for '{}' on '{}' (landed on {}){}.",
+                username,
+                self.base_url,
+                post_final_url,
+                feedback
             ));
         }
 
